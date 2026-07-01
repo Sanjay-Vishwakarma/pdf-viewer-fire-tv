@@ -22,6 +22,7 @@ import android.widget.ScrollView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import com.ippo561.firetvpdfviewer.epub.EpubPageView
 import com.ippo561.firetvpdfviewer.storage.RecentPdfStore
 import com.ippo561.firetvpdfviewer.storage.StorageScanner
 import com.ippo561.firetvpdfviewer.ui.RemoteTextButton
@@ -31,15 +32,17 @@ import com.ippo561.firetvpdfviewer.ui.dp
 import com.ippo561.firetvpdfviewer.ui.label
 import com.ippo561.firetvpdfviewer.ui.overlayAction
 import com.ippo561.firetvpdfviewer.ui.sectionTitle
+import com.ippo561.firetvpdfviewer.viewer.DocumentPageView
 import com.ippo561.firetvpdfviewer.viewer.PdfPageView
 import java.io.File
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var root: FrameLayout
     private lateinit var recentStore: RecentPdfStore
     private var browserDir: File = Environment.getExternalStorageDirectory()
     private var currentFile: File? = null
-    private var viewer: PdfPageView? = null
+    private var viewer: DocumentPageView? = null
     private var overlay: LinearLayout? = null
     private var overlayHeader: RemoteTextButton? = null
     private var firstOverlayAction: RemoteTextButton? = null
@@ -57,7 +60,7 @@ class MainActivity : ComponentActivity() {
         })
         intent?.data?.takeIf { intent?.action == Intent.ACTION_VIEW }?.let {
             openedFromExternalApp = true
-            openPdf(it)
+            openExternalDocument(it)
         } ?: run {
             showBrowser()
             requestStorageAccessIfNeeded()
@@ -70,7 +73,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val pdfView = viewer ?: return super.onKeyDown(keyCode, event)
+        val documentView = viewer ?: return super.onKeyDown(keyCode, event)
         if (!isViewerOpen) return super.onKeyDown(keyCode, event)
 
         if (overlay?.visibility == View.VISIBLE) {
@@ -80,12 +83,12 @@ class MainActivity : ComponentActivity() {
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
                 hideOverlay()
-                pdfView.panVertical(-1)
+                documentView.panVertical(-1)
                 return true
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                 hideOverlay()
-                pdfView.panVertical(1)
+                documentView.panVertical(1)
                 return true
             }
             if (currentFocus is RemoteTextButton) return super.onKeyDown(keyCode, event)
@@ -99,19 +102,19 @@ class MainActivity : ComponentActivity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> {
-                pdfView.panOrPreviousPage()
+                documentView.panOrPreviousPage()
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                pdfView.panOrNextPage()
+                documentView.panOrNextPage()
                 true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                pdfView.panVertical(-1)
+                documentView.panVertical(-1)
                 true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                pdfView.panVertical(1)
+                documentView.panVertical(1)
                 true
             }
             else -> super.onKeyDown(keyCode, event)
@@ -158,13 +161,13 @@ class MainActivity : ComponentActivity() {
             setPadding(dp(32), dp(24), dp(32), dp(24))
         }
         root.addView(page, FrameLayout.LayoutParams(-1, -1))
-        page.addView(label("Fire TV PDF Viewer", 28, Color.WHITE, bold = true))
+        page.addView(label("Fire TV PDF/EPUB Viewer", 28, Color.WHITE, bold = true))
         page.addView(label(browserDir.absolutePath, 15, Color.rgb(170, 184, 204)))
         page.addView(sectionTitle("Recent files"))
         page.addView(recentFilesRow())
         page.addView(sectionTitle("Storage roots"))
         page.addView(storageRootsRow())
-        page.addView(sectionTitle("Folders and PDFs"))
+        page.addView(sectionTitle("Folders and documents"))
 
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -174,13 +177,14 @@ class MainActivity : ComponentActivity() {
     private fun addBrowserEntries(list: LinearLayout) {
         val entries = StorageScanner.entries(browserDir)
         if (entries.isEmpty()) {
-            list.addView(label("No folders or PDF files found here.", 18, Color.rgb(210, 218, 232)))
+            list.addView(label("No folders, PDF files, or EPUB files found here.", 18, Color.rgb(210, 218, 232)))
             return
         }
         entries.forEachIndexed { index, file ->
             val prefix = when {
                 file.name == ".." -> "../"
                 file.isDirectory -> "[DIR] "
+                file.extension.equals("epub", ignoreCase = true) -> "[EPUB] "
                 else -> "[PDF] "
             }
             val row = browserRow(prefix + file.name)
@@ -200,7 +204,7 @@ class MainActivity : ComponentActivity() {
                 browserDir = file
                 showBrowser()
             }
-            else -> openPdf(file, recentStore.savedPage(file))
+            else -> openDocument(file, recentStore.savedPage(file))
         }
     }
 
@@ -208,12 +212,12 @@ class MainActivity : ComponentActivity() {
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val recent = recentStore.read()
         if (recent.isEmpty()) {
-            row.addView(label("No recent PDFs yet", 17, Color.rgb(160, 170, 185)))
+            row.addView(label("No recent files yet", 17, Color.rgb(160, 170, 185)))
         } else {
             recent.forEach { entry ->
                 val file = File(entry.path)
                 row.addView(chip(file.name.ifBlank { entry.path }).apply {
-                    setOnClickListener { openPdf(file, entry.page) }
+                    setOnClickListener { openDocument(file, entry.page) }
                 })
             }
         }
@@ -233,12 +237,48 @@ class MainActivity : ComponentActivity() {
         return HorizontalScrollView(this).apply { addView(row) }
     }
 
+    private fun openDocument(file: File, page: Int) {
+        if (file.extension.equals("epub", ignoreCase = true)) {
+            openEpub(file, page)
+        } else {
+            openPdf(file, page)
+        }
+    }
+
     private fun openPdf(file: File, page: Int) {
         if (!file.exists() || !file.canRead()) {
             Toast.makeText(this, "Cannot read ${file.name}", Toast.LENGTH_LONG).show()
             return
         }
-        openPdfInternal(
+        openDocumentInternal(
+            documentType = "PDF",
+            documentView = PdfPageView(this),
+            onOpen = { it.openDocument(file, page) },
+            onPageChanged = { recentStore.save(file, it) },
+            onOpened = {
+                currentFile = file
+            }
+        )
+    }
+
+    private fun openPdf(uri: Uri) {
+        openDocumentInternal(
+            documentType = "PDF",
+            documentView = PdfPageView(this),
+            onOpen = { it.openDocument(uri, 0) },
+            onPageChanged = {},
+            onOpened = { currentFile = null }
+        )
+    }
+
+    private fun openEpub(file: File, page: Int) {
+        if (!file.exists() || !file.canRead()) {
+            Toast.makeText(this, "Cannot read ${file.name}", Toast.LENGTH_LONG).show()
+            return
+        }
+        openDocumentInternal(
+            documentType = "EPUB",
+            documentView = EpubPageView(this),
             onOpen = { it.openDocument(file, page) },
             onPageChanged = { recentStore.save(file, it) },
             onOpened = {
@@ -248,37 +288,51 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun openPdf(uri: Uri) {
-        openPdfInternal(
+    private fun openEpub(uri: Uri) {
+        openDocumentInternal(
+            documentType = "EPUB",
+            documentView = EpubPageView(this),
             onOpen = { it.openDocument(uri, 0) },
             onPageChanged = {},
             onOpened = { currentFile = null }
         )
     }
 
-    private fun openPdfInternal(
-        onOpen: (PdfPageView) -> Unit,
+    private fun openExternalDocument(uri: Uri) {
+        val mimeType = contentResolver.getType(uri)?.lowercase(Locale.US)
+        val uriText = uri.toString().lowercase(Locale.US)
+        if (mimeType == "application/epub+zip" || uriText.substringBefore("?").endsWith(".epub")) {
+            openEpub(uri)
+        } else {
+            openPdf(uri)
+        }
+    }
+
+    private fun openDocumentInternal(
+        documentType: String,
+        documentView: DocumentPageView,
+        onOpen: (DocumentPageView) -> Unit,
         onPageChanged: (Int) -> Unit,
-        onOpened: (PdfPageView) -> Unit
+        onOpened: (DocumentPageView) -> Unit
     ) {
         root.removeAllViews()
         root.setBackgroundColor(Color.BLACK)
-        val pdfView = PdfPageView(this).apply { this.onPageChanged = onPageChanged }
+        documentView.onPageChanged = onPageChanged
         try {
-            onOpen(pdfView)
+            onOpen(documentView)
         } catch (error: Exception) {
-            Toast.makeText(this, "Failed to open PDF: ${error.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Failed to open $documentType: ${error.message}", Toast.LENGTH_LONG).show()
             showBrowser()
             return
         }
 
-        onOpened(pdfView)
-        viewer = pdfView
+        onOpened(documentView)
+        viewer = documentView
         isViewerOpen = true
-        root.addView(pdfView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(documentView.view, FrameLayout.LayoutParams(-1, -1))
         root.addView(buildOverlay(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         overlay?.visibility = View.GONE
-        pdfView.requestFocus()
+        documentView.view.requestFocus()
     }
 
     private fun closeViewer() {
@@ -322,17 +376,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showJumpDialog() {
-        val pdfView = viewer ?: return
+        val documentView = viewer ?: return
         val input = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            hint = "1-${pdfView.pageCount}"
-            setText((pdfView.currentPage + 1).toString())
+            hint = "1-${documentView.pageCount}"
+            setText((documentView.currentPage + 1).toString())
             selectAll()
         }
         AlertDialog.Builder(this)
             .setTitle("Jump to page")
             .setView(input)
-            .setPositiveButton("Go") { _, _ -> input.text.toString().toIntOrNull()?.let { pdfView.goToPage(it - 1) } }
+            .setPositiveButton("Go") { _, _ -> input.text.toString().toIntOrNull()?.let { documentView.goToPage(it - 1) } }
             .setNegativeButton("Cancel", null)
             .setOnDismissListener { firstOverlayAction?.requestFocus() }
             .show()
@@ -345,6 +399,6 @@ class MainActivity : ComponentActivity() {
 
     private fun hideOverlay() {
         overlay?.visibility = View.GONE
-        viewer?.requestFocus()
+        viewer?.view?.requestFocus()
     }
 }

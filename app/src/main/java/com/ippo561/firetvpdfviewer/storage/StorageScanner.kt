@@ -19,9 +19,12 @@ object StorageScanner {
         val files = dir.listFiles()?.toList().orEmpty()
         val dirs = files.filter { it.isDirectory && it.canRead() && !it.name.startsWith(".") }
             .sortedBy { it.name.lowercase(Locale.US) }
-        val pdfs = files.filter { it.isFile && it.extension.equals("pdf", ignoreCase = true) }
+        val documents = files.filter {
+            it.isFile && (it.extension.equals("pdf", ignoreCase = true) ||
+                it.extension.equals("epub", ignoreCase = true))
+        }
             .sortedBy { it.name.lowercase(Locale.US) }
         val parent = if (dir.parentFile != null) listOf(File(dir, "..")) else emptyList()
-        return parent + dirs + pdfs
+        return parent + dirs + documents
     }
 }

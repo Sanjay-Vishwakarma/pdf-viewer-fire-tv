@@ -30,11 +30,14 @@ private data class CacheKey(
 
 private data class DrawPage(val bitmap: Bitmap, val centerX: Float, val centerY: Float)
 
-class PdfPageView(context: Context) : View(context) {
-    var onPageChanged: ((Int) -> Unit)? = null
-    var currentPage: Int = 0
+class PdfPageView(context: Context) : View(context), DocumentPageView {
+    override val view: View
+        get() = this
+
+    override var onPageChanged: ((Int) -> Unit)? = null
+    override var currentPage: Int = 0
         private set
-    var pageCount: Int = 0
+    override var pageCount: Int = 0
         private set
 
     private var fileDescriptor: ParcelFileDescriptor? = null
@@ -62,13 +65,13 @@ class PdfPageView(context: Context) : View(context) {
         setLayerType(LAYER_TYPE_HARDWARE, null)
     }
 
-    fun openDocument(file: File, savedPage: Int) {
+    override fun openDocument(file: File, savedPage: Int) {
         closeDocument()
         fileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         openRenderer(savedPage)
     }
 
-    fun openDocument(uri: Uri, savedPage: Int) {
+    override fun openDocument(uri: Uri, savedPage: Int) {
         closeDocument()
         fileDescriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: error("Unable to open document")
         openRenderer(savedPage)
@@ -82,7 +85,7 @@ class PdfPageView(context: Context) : View(context) {
         invalidateRender()
     }
 
-    fun closeDocument() {
+    override fun closeDocument() {
         bitmap = null
         activeKey = null
         cache.values.forEach { it.recycle() }
@@ -93,7 +96,7 @@ class PdfPageView(context: Context) : View(context) {
         fileDescriptor = null
     }
 
-    fun goToPage(page: Int) {
+    override fun goToPage(page: Int) {
         if (pageCount == 0) return
         val oldPage = currentPage
         currentPage = page.coerceIn(0, pageCount - 1)
@@ -103,7 +106,7 @@ class PdfPageView(context: Context) : View(context) {
         onPageChanged?.invoke(currentPage)
     }
 
-    fun panOrPreviousPage() {
+    override fun panOrPreviousPage() {
         if (canPanHorizontal(-1)) {
             panX = (panX + width * 0.18f).coerceIn(-maxPanX(), maxPanX())
             postInvalidateOnAnimation()
@@ -113,7 +116,7 @@ class PdfPageView(context: Context) : View(context) {
         if (currentPage > 0) goToPage(currentPage - step)
     }
 
-    fun panOrNextPage() {
+    override fun panOrNextPage() {
         if (canPanHorizontal(1)) {
             panX = (panX - width * 0.18f).coerceIn(-maxPanX(), maxPanX())
             postInvalidateOnAnimation()
@@ -123,7 +126,7 @@ class PdfPageView(context: Context) : View(context) {
         if (currentPage < pageCount - 1) goToPage(currentPage + step)
     }
 
-    fun panVertical(direction: Int) {
+    override fun panVertical(direction: Int) {
         val minPan = minPanY()
         val maxPan = maxPanY()
         if (minPan < maxPan) {
@@ -143,9 +146,9 @@ class PdfPageView(context: Context) : View(context) {
         }
     }
 
-    fun zoomIn() = changeZoom(1)
+    override fun zoomIn() = changeZoom(1)
 
-    fun zoomOut() = changeZoom(-1)
+    override fun zoomOut() = changeZoom(-1)
 
     private fun changeZoom(delta: Int) {
         val next = (zoomStep + delta).coerceIn(0, zoomValues.lastIndex)
@@ -156,14 +159,14 @@ class PdfPageView(context: Context) : View(context) {
         invalidateRender()
     }
 
-    fun toggleFitMode() {
+    override fun toggleFitMode() {
         fitMode = if (fitMode == FitMode.WIDTH) FitMode.SCREEN else FitMode.WIDTH
         resetPan()
         clearCache()
         invalidateRender()
     }
 
-    fun toggleTwoPageMode() {
+    override fun toggleTwoPageMode() {
         twoPageMode = !twoPageMode
         if (twoPageMode && currentPage % 2 != 0) currentPage -= 1
         resetPan()
@@ -172,14 +175,14 @@ class PdfPageView(context: Context) : View(context) {
         onPageChanged?.invoke(currentPage)
     }
 
-    fun rotateClockwise() {
+    override fun rotateClockwise() {
         rotation = (rotation + 90) % 360
         resetPan()
         clearCache()
         invalidateRender()
     }
 
-    fun toggleNightMode() {
+    override fun toggleNightMode() {
         nightMode = !nightMode
         paint.colorFilter = if (nightMode) {
             ColorMatrixColorFilter(ColorMatrix(floatArrayOf(

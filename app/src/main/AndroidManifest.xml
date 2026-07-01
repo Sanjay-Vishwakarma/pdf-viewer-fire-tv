@@ -14,15 +14,15 @@
 
     <application
             android:allowBackup="true"
-            android:banner="@mipmap/ic_launcher"
+            android:banner="@drawable/ic_tv_banner"
             android:hardwareAccelerated="true"
-            android:icon="@mipmap/ic_launcher"
+            android:icon="@drawable/ic_launcher_pdf"
             android:label="@string/app_name"
             android:resizeableActivity="true"
             android:supportsRtl="true"
             android:theme="@style/Theme.PDFViewer">
         <activity
-                android:name=".MainActivity"
+                android:name="com.ippo561.firetvpdfviewer.MainActivity"
                 android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
@@ -34,6 +34,11 @@
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <data android:mimeType="application/pdf"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="application/epub+zip"/>
             </intent-filter>
         </activity>
     </application>
