@@ -1,0 +1,12 @@
+# Secrets and machine-specific files
+keystore.properties
+*.jks
+*.keystore
+local.properties
+
+# Build output and caches
+/build
+/app/build
+/.gradle
+/.idea
+*.iml
