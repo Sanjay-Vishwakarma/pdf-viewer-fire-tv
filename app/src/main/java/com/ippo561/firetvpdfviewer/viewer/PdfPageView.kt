@@ -7,404 +7,569 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
-import android.graphics.pdf.PdfRenderer
-import android.net.Uri
+import android.graphics.RectF
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.view.View
-import java.io.File
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class FitMode { WIDTH, SCREEN }
+/**
+ * Draws the current page(s) of a PDF. Rendering happens on [PdfRenderWorker];
+ * this view only blits cached bitmaps, so D-pad input always stays responsive.
+ */
+class PdfPageView(context: Context) : View(context), PdfRenderWorker.Listener {
 
-private data class CacheKey(
-    val page: Int,
-    val zoomStep: Int,
-    val fitMode: FitMode,
-    val twoPageMode: Boolean,
-    val rotation: Int,
-    val width: Int,
-    val height: Int
-)
+    interface Listener {
+        fun onDocumentOpened(pageCount: Int)
+        fun onDocumentFailed(error: Throwable)
+        fun onPageChanged(page: Int)
+        fun onViewStateChanged()
+    }
 
-private data class DrawPage(val bitmap: Bitmap, val centerX: Float, val centerY: Float)
+    var listener: Listener? = null
 
-class PdfPageView(context: Context) : View(context) {
-    var onPageChanged: ((Int) -> Unit)? = null
     var currentPage: Int = 0
         private set
     var pageCount: Int = 0
         private set
+    var fitWidth: Boolean = true
+        private set
+    var twoPage: Boolean = false
+        private set
+    var nightMode: Boolean = false
+        private set
+    val zoomPercent: Int get() = (zoomValues[zoomStep] * 100).roundToInt()
+    val isOpen: Boolean get() = pageCount > 0
 
-    private var fileDescriptor: ParcelFileDescriptor? = null
-    private var renderer: PdfRenderer? = null
-    private var bitmap: Bitmap? = null
-    private var activeKey: CacheKey? = null
-    private val cache = LinkedHashMap<CacheKey, Bitmap>()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private var worker: PdfRenderWorker? = null
+    private val cache = HashMap<RenderKey, Bitmap>()
+    private val pending = HashSet<RenderKey>()
+    private val failedPages = HashSet<Int>()
+    private var fallback: Bitmap? = null
+    private var fallbackKey: RenderKey? = null
+    private var pixelLimit = 6_000_000
+
+    private val zoomValues = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
     private var zoomStep = 2
-    private var fitMode = FitMode.WIDTH
-    private var twoPageMode = false
-    private var rotation = 0
-    private var nightMode = false
+    private var pageRotation = 0
+
     private var panX = 0f
     private var panY = 0f
+    private var targetPanX = 0f
+    private var targetPanY = 0f
     private var contentWidth = 0f
     private var contentHeight = 0f
-    private var pageTransitionText: String? = null
-    private var pageTransitionUntilMs = 0L
-    private val zoomValues = floatArrayOf(0.5f, 0.75f, 1f, 1.5f, 2f, 3f)
+    private var alignBottomOnArrive = false
 
-    init {
-        isFocusable = true
-        isFocusableInTouchMode = true
-        setLayerType(LAYER_TYPE_HARDWARE, null)
+    private val density = resources.displayMetrics.density
+    private val pagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(30, 36, 46) }
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 7, 11, 17) }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 15f * density
     }
-
-    fun openDocument(file: File, savedPage: Int) {
-        closeDocument()
-        fileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-        openRenderer(savedPage)
+    private val barTrackPaint = Paint().apply { color = Color.argb(90, 255, 255, 255) }
+    private val barPaint = Paint().apply { color = Color.rgb(79, 195, 247) }
+    private val spinnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(79, 195, 247)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * density
+        strokeCap = Paint.Cap.ROUND
     }
-
-    fun openDocument(uri: Uri, savedPage: Int) {
-        closeDocument()
-        fileDescriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: error("Unable to open document")
-        openRenderer(savedPage)
-    }
-
-    private fun openRenderer(savedPage: Int) {
-        renderer = PdfRenderer(fileDescriptor!!)
-        pageCount = renderer?.pageCount ?: 0
-        currentPage = savedPage.coerceIn(0, max(0, pageCount - 1))
-        resetPan()
-        invalidateRender()
-    }
-
-    fun closeDocument() {
-        bitmap = null
-        activeKey = null
-        cache.values.forEach { it.recycle() }
-        cache.clear()
-        renderer?.close()
-        renderer = null
-        fileDescriptor?.close()
-        fileDescriptor = null
-    }
-
-    fun goToPage(page: Int) {
-        if (pageCount == 0) return
-        val oldPage = currentPage
-        currentPage = page.coerceIn(0, pageCount - 1)
-        if (oldPage != currentPage) showPageTransition(oldPage, currentPage)
-        resetPan()
-        invalidateRender()
-        onPageChanged?.invoke(currentPage)
-    }
-
-    fun panOrPreviousPage() {
-        if (canPanHorizontal(-1)) {
-            panX = (panX + width * 0.18f).coerceIn(-maxPanX(), maxPanX())
-            postInvalidateOnAnimation()
-            return
-        }
-        val step = if (twoPageMode) 2 else 1
-        if (currentPage > 0) goToPage(currentPage - step)
-    }
-
-    fun panOrNextPage() {
-        if (canPanHorizontal(1)) {
-            panX = (panX - width * 0.18f).coerceIn(-maxPanX(), maxPanX())
-            postInvalidateOnAnimation()
-            return
-        }
-        val step = if (twoPageMode) 2 else 1
-        if (currentPage < pageCount - 1) goToPage(currentPage + step)
-    }
-
-    fun panVertical(direction: Int) {
-        val minPan = minPanY()
-        val maxPan = maxPanY()
-        if (minPan < maxPan) {
-            val canMoveDown = direction > 0 && panY > minPan
-            val canMoveUp = direction < 0 && panY < maxPan
-            if (canMoveDown || canMoveUp) {
-                panY = (panY - direction * height * 0.12f).coerceIn(minPan, maxPan)
-                postInvalidateOnAnimation()
-                return
-            }
-        }
-
-        if (direction > 0 && currentPage < pageCount - 1) {
-            goToPage(currentPage + if (twoPageMode) 2 else 1)
-        } else if (direction < 0 && currentPage > 0) {
-            goToPage(currentPage - if (twoPageMode) 2 else 1)
-        }
-    }
-
-    fun zoomIn() = changeZoom(1)
-
-    fun zoomOut() = changeZoom(-1)
-
-    private fun changeZoom(delta: Int) {
-        val next = (zoomStep + delta).coerceIn(0, zoomValues.lastIndex)
-        if (next == zoomStep) return
-        zoomStep = next
-        resetPan()
-        clearCache()
-        invalidateRender()
-    }
-
-    fun toggleFitMode() {
-        fitMode = if (fitMode == FitMode.WIDTH) FitMode.SCREEN else FitMode.WIDTH
-        resetPan()
-        clearCache()
-        invalidateRender()
-    }
-
-    fun toggleTwoPageMode() {
-        twoPageMode = !twoPageMode
-        if (twoPageMode && currentPage % 2 != 0) currentPage -= 1
-        resetPan()
-        clearCache()
-        invalidateRender()
-        onPageChanged?.invoke(currentPage)
-    }
-
-    fun rotateClockwise() {
-        rotation = (rotation + 90) % 360
-        resetPan()
-        clearCache()
-        invalidateRender()
-    }
-
-    fun toggleNightMode() {
-        nightMode = !nightMode
-        paint.colorFilter = if (nightMode) {
-            ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+    private val tmpRect = RectF()
+    private var spinnerAngle = 0f
+    private var statusShownAt = 0L
+    private val invertFilter = ColorMatrixColorFilter(
+        ColorMatrix(
+            floatArrayOf(
                 -1f, 0f, 0f, 0f, 255f,
                 0f, -1f, 0f, 0f, 255f,
                 0f, 0f, -1f, 0f, 255f,
                 0f, 0f, 0f, 1f, 0f
-            )))
-        } else {
-            null
-        }
+            )
+        )
+    )
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    // ---- document lifecycle ----
+
+    fun open(startPage: Int, opener: () -> ParcelFileDescriptor) {
+        close()
+        currentPage = max(0, startPage)
+        worker = PdfRenderWorker(this).also { it.open(opener) }
+    }
+
+    fun close() {
+        worker?.close()
+        worker = null
+        pageCount = 0
+        pending.clear()
+        failedPages.clear()
+        clearCache(keepCurrentAsFallback = false)
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        close()
+    }
+
+    override fun onOpened(pageCount: Int) {
+        this.pageCount = pageCount
+        currentPage = currentPage.coerceIn(0, max(0, pageCount - 1))
+        if (twoPage && currentPage % 2 != 0) currentPage -= 1
+        resetPan()
+        showStatus()
+        requestRenders()
         invalidate()
+        listener?.onDocumentOpened(pageCount)
+    }
+
+    override fun onOpenFailed(error: Throwable) {
+        listener?.onDocumentFailed(error)
+    }
+
+    override fun onRendered(result: RenderResult) {
+        pending.remove(result.key)
+        val key = result.key
+        if (!matchesCurrentSettings(key) || key.page !in keepWindow()) {
+            result.bitmap.recycle()
+            requestRenders()
+            return
+        }
+        cache.remove(key)?.recycle()
+        cache[key] = result.bitmap
+        failedPages.remove(key.page)
+        if (key.page == currentPage) dropFallback()
+        pruneCache()
+        requestRenders()
+        invalidate()
+    }
+
+    override fun onRenderSkipped(key: RenderKey) {
+        pending.remove(key)
+        requestRenders()
+    }
+
+    override fun onRenderFailed(key: RenderKey, error: Throwable) {
+        pending.remove(key)
+        if (error is OutOfMemoryError) {
+            pixelLimit = max(1_500_000, pixelLimit / 2)
+            clearCache(keepCurrentAsFallback = false)
+        } else {
+            failedPages.add(key.page)
+        }
+        requestRenders()
+        invalidate()
+    }
+
+    // ---- navigation ----
+
+    fun goToPage(page: Int, alignBottom: Boolean = false) {
+        if (pageCount == 0) return
+        var target = page.coerceIn(0, pageCount - 1)
+        if (twoPage && target % 2 != 0) target -= 1
+        if (target == currentPage) return
+        currentPage = target
+        alignBottomOnArrive = alignBottom
+        dropFallback()
+        resetPan()
+        pruneCache()
+        showStatus()
+        requestRenders()
+        invalidate()
+        listener?.onPageChanged(currentPage)
+    }
+
+    fun nextPage(alignBottom: Boolean = false) = goToPage(currentPage + pageStep(), alignBottom)
+
+    fun previousPage(alignBottom: Boolean = false) = goToPage(currentPage - pageStep(), alignBottom)
+
+    fun skipPages(delta: Int) = goToPage(currentPage + delta)
+
+    /** D-pad left: pan when zoomed past the width, otherwise previous page. */
+    fun moveLeft(repeat: Boolean) {
+        if (!panHorizontal(-1, repeat)) previousPage()
+    }
+
+    fun moveRight(repeat: Boolean) {
+        if (!panHorizontal(1, repeat)) nextPage()
+    }
+
+    /** D-pad up: scroll up, and at the top of the page jump to the bottom of the previous one. */
+    fun moveUp(repeat: Boolean) {
+        if (!panVertical(-1, repeat)) {
+            if (!repeat) previousPage(alignBottom = true)
+        }
+    }
+
+    fun moveDown(repeat: Boolean) {
+        if (!panVertical(1, repeat)) {
+            if (!repeat) nextPage()
+        }
+    }
+
+    private fun pageStep() = if (twoPage) 2 else 1
+
+    private fun panHorizontal(direction: Int, repeat: Boolean): Boolean {
+        val limit = maxPanX()
+        if (limit <= 0f) return false
+        val step = width * (if (repeat) 0.10f else 0.25f)
+        val next = (targetPanX - direction * step).coerceIn(-limit, limit)
+        if (abs(next - targetPanX) < 0.5f) return false
+        targetPanX = next
+        showStatus()
+        postInvalidateOnAnimation()
+        return true
+    }
+
+    private fun panVertical(direction: Int, repeat: Boolean): Boolean {
+        val minPan = minPanY()
+        if (minPan >= 0f) return false
+        val step = height * (if (repeat) 0.10f else 0.33f)
+        val next = (targetPanY - direction * step).coerceIn(minPan, 0f)
+        if (abs(next - targetPanY) < 0.5f) return false
+        targetPanY = next
+        showStatus()
+        postInvalidateOnAnimation()
+        return true
+    }
+
+    // ---- view settings ----
+
+    fun zoomIn() = setZoomStep(zoomStep + 1)
+
+    fun zoomOut() = setZoomStep(zoomStep - 1)
+
+    private fun setZoomStep(step: Int) {
+        val next = step.coerceIn(0, zoomValues.lastIndex)
+        if (next == zoomStep) return
+        zoomStep = next
+        settingsChanged()
+    }
+
+    fun toggleFitMode() {
+        fitWidth = !fitWidth
+        settingsChanged()
+    }
+
+    fun toggleTwoPage() {
+        twoPage = !twoPage
+        if (twoPage && currentPage % 2 != 0) currentPage -= 1
+        settingsChanged()
+        listener?.onPageChanged(currentPage)
+    }
+
+    fun rotateClockwise() {
+        pageRotation = (pageRotation + 90) % 360
+        settingsChanged()
+    }
+
+    fun toggleNightMode() {
+        nightMode = !nightMode
+        val filter = if (nightMode) invertFilter else null
+        pagePaint.colorFilter = filter
+        fallbackPaint.colorFilter = filter
+        invalidate()
+        listener?.onViewStateChanged()
+    }
+
+    private fun settingsChanged() {
+        clearCache(keepCurrentAsFallback = true)
+        resetPan()
+        showStatus()
+        requestRenders()
+        invalidate()
+        listener?.onViewStateChanged()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw || h != oldh) {
+            clearCache(keepCurrentAsFallback = true)
             resetPan()
-            clearCache()
-            invalidateRender()
+            requestRenders()
         }
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        canvas.drawColor(if (nightMode) Color.BLACK else Color.rgb(22, 24, 28))
-        val pages = ensureDrawPages()
-        if (pages.isEmpty()) return
+    // ---- render scheduling ----
 
-        canvas.save()
-        canvas.translate(width / 2f + panX, pageGroupCenterY() + panY)
-        canvas.rotate(rotation.toFloat())
-        pages.forEach { page ->
-            canvas.drawBitmap(page.bitmap, page.centerX - page.bitmap.width / 2f, page.centerY - page.bitmap.height / 2f, paint)
-        }
-        canvas.restore()
+    private fun keyFor(page: Int) = RenderKey(page, zoomValues[zoomStep], fitWidth, twoPage, pageRotation, width, height, pixelLimit)
 
-        val mode = if (twoPageMode) "two-page" else fitMode.name.lowercase()
-        val lastVisible = if (twoPageMode) min(pageCount, currentPage + 2) else currentPage + 1
-        val pageLabel = if (twoPageMode && currentPage + 1 < lastVisible) "${currentPage + 1}-$lastVisible" else "${currentPage + 1}"
-        val status = "Page $pageLabel/$pageCount   Zoom ${(zoomValues[zoomStep] * 100).roundToInt()}%   $mode"
-        val statusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 18f * resources.displayMetrics.density
-        }
-        canvas.drawText(status, 24f, height - 28f, statusPaint)
-        drawPageTransition(canvas)
-        clampPanIfNeeded()
+    private fun matchesCurrentSettings(key: RenderKey): Boolean =
+        key.zoom == zoomValues[zoomStep] && key.fitWidth == fitWidth && key.twoPage == twoPage &&
+            key.rotation == pageRotation && key.viewWidth == width && key.viewHeight == height && key.pixelLimit == pixelLimit
+
+    private fun visiblePages(): IntArray {
+        if (pageCount == 0) return IntArray(0)
+        return if (twoPage && currentPage + 1 < pageCount) intArrayOf(currentPage, currentPage + 1) else intArrayOf(currentPage)
     }
 
-    private fun ensureDrawPages(): List<DrawPage> {
-        val pdf = renderer ?: return emptyList()
-        if (width <= 0 || height <= 0 || pageCount <= 0) return emptyList()
-        val pageIndexes = if (twoPageMode) {
-            listOf(currentPage, currentPage + 1).filter { it in 0 until pageCount }
+    private fun neighbourPages(): List<Int> {
+        val step = pageStep()
+        val candidates = if (twoPage) {
+            listOf(currentPage + step, currentPage + step + 1, currentPage - step, currentPage - step + 1)
         } else {
-            listOf(currentPage)
+            listOf(currentPage + 1, currentPage - 1)
         }
-        val bitmaps = pageIndexes.mapNotNull { pageIndex ->
-            val key = cacheKeyFor(pdf, pageIndex) ?: return@mapNotNull null
-            val pageBitmap = cache[key] ?: renderPage(pdf, pageIndex, key).also { cache[key] = it }
-            if (pageIndex == currentPage) {
-                bitmap = pageBitmap
-                activeKey = key
-            }
-            pageBitmap
-        }
-        if (bitmaps.isEmpty()) return emptyList()
-
-        val gap = if (twoPageMode && bitmaps.size > 1) 24f * resources.displayMetrics.density else 0f
-        contentWidth = bitmaps.sumOf { shownWidth(it).toDouble() }.toFloat() + gap
-        contentHeight = bitmaps.maxOf { shownHeight(it) }.toFloat()
-        var cursor = -contentWidth / 2f
-        val drawPages = bitmaps.map { pageBitmap ->
-            val pageShownWidth = shownWidth(pageBitmap).toFloat()
-            val centerX = cursor + pageShownWidth / 2f
-            cursor += pageShownWidth + gap
-            DrawPage(pageBitmap, centerX, 0f)
-        }
-        pruneCache()
-        return drawPages
+        return candidates.filter { it in 0 until pageCount }
     }
 
-    private fun cacheKeyFor(pdf: PdfRenderer, pageIndex: Int): CacheKey? {
-        val page = pdf.openPage(pageIndex)
-        return try {
-            val pageWidth = page.width
-            val pageHeight = page.height
-            val rotatedWidth = if (rotation % 180 == 0) pageWidth else pageHeight
-            val rotatedHeight = if (rotation % 180 == 0) pageHeight else pageWidth
-            val gap = if (twoPageMode) 24f * resources.displayMetrics.density else 0f
-            val availableWidth = if (twoPageMode) (width - gap) / 2f else width.toFloat()
-            val fitScale = if (fitMode == FitMode.WIDTH && !twoPageMode) {
-                availableWidth / rotatedWidth.toFloat()
-            } else {
-                min(availableWidth / rotatedWidth.toFloat(), height.toFloat() / rotatedHeight.toFloat())
-            }
-            val scale = fitScale * zoomValues[zoomStep]
-            var targetWidth = max(1, (pageWidth * scale).roundToInt())
-            var targetHeight = max(1, (pageHeight * scale).roundToInt())
-            val pixelLimit = 7_000_000f
-            val pixels = targetWidth.toFloat() * targetHeight.toFloat()
-            if (pixels > pixelLimit) {
-                val shrink = kotlin.math.sqrt(pixelLimit / pixels)
-                targetWidth = max(1, (targetWidth * shrink).roundToInt())
-                targetHeight = max(1, (targetHeight * shrink).roundToInt())
-            }
-            CacheKey(pageIndex, zoomStep, fitMode, twoPageMode, rotation, targetWidth, targetHeight)
-        } finally {
-            page.close()
-        }
+    private fun keepWindow(): IntRange {
+        val step = pageStep()
+        return (currentPage - step)..(currentPage + step + (if (twoPage) 1 else 0))
     }
 
-    private fun renderPage(pdf: PdfRenderer, pageIndex: Int, key: CacheKey): Bitmap {
-        val page = pdf.openPage(pageIndex)
-        return try {
-            Bitmap.createBitmap(key.width, key.height, Bitmap.Config.ARGB_8888).also { output ->
-                output.eraseColor(Color.WHITE)
-                page.render(output, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+    private fun requestRenders() {
+        val w = worker ?: return
+        if (width <= 0 || height <= 0 || pageCount == 0) return
+        val visible = visiblePages().map(::keyFor)
+        val neighbours = neighbourPages().map(::keyFor)
+        w.wanted = (visible + neighbours).toHashSet()
+        visible.forEach { key ->
+            if (key !in cache && key !in pending && key.page !in failedPages) {
+                pending.add(key)
+                w.render(key)
             }
-        } finally {
-            page.close()
+        }
+        if (visible.all { it in cache }) {
+            neighbours.forEach { key ->
+                if (key !in cache && key !in pending && key.page !in failedPages) {
+                    pending.add(key)
+                    w.render(key)
+                }
+            }
         }
     }
 
     private fun pruneCache() {
-        val allowedPages = if (twoPageMode) {
-            setOf(currentPage - 2, currentPage - 1, currentPage, currentPage + 1, currentPage + 2)
-        } else {
-            setOf(currentPage - 1, currentPage, currentPage + 1)
-        }
-        val iterator = cache.iterator()
+        val window = keepWindow()
+        val iterator = cache.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (entry.key.page !in allowedPages ||
-                entry.key.zoomStep != zoomStep ||
-                entry.key.fitMode != fitMode ||
-                entry.key.twoPageMode != twoPageMode ||
-                entry.key.rotation != rotation
-            ) {
-                if (entry.value != bitmap) entry.value.recycle()
+            if (!matchesCurrentSettings(entry.key) || entry.key.page !in window) {
+                entry.value.recycle()
                 iterator.remove()
             }
         }
     }
 
-    private fun clearCache() {
-        bitmap = null
-        activeKey = null
+    private fun clearCache(keepCurrentAsFallback: Boolean) {
+        val currentKey = cache.keys.firstOrNull { it.page == currentPage }
+        dropFallback()
+        if (keepCurrentAsFallback && currentKey != null) {
+            fallback = cache.remove(currentKey)
+            fallbackKey = currentKey
+        }
         cache.values.forEach { it.recycle() }
         cache.clear()
     }
 
-    private fun invalidateRender() {
-        bitmap = null
-        activeKey = null
+    private fun dropFallback() {
+        fallback?.recycle()
+        fallback = null
+        fallbackKey = null
+    }
+
+    // ---- drawing ----
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawColor(if (nightMode) Color.BLACK else Color.rgb(16, 18, 22))
+        if (pageCount == 0) return
+
+        val pages = visiblePages()
+        val bitmaps = arrayOfNulls<Bitmap>(pages.size)
+        for (i in pages.indices) bitmaps[i] = cache[keyFor(pages[i])]
+        val current = bitmaps[0]
+
+        if (current != null) {
+            drawPages(canvas, bitmaps)
+        } else {
+            drawWaiting(canvas)
+        }
+        drawStatus(canvas)
+    }
+
+    private fun drawPages(canvas: Canvas, bitmaps: Array<Bitmap?>) {
+        val gap = if (bitmaps.size > 1) PdfRenderWorker.TWO_PAGE_GAP_FRACTION * width else 0f
+        var total = 0f
+        var tallest = 0f
+        bitmaps.forEach { bitmap ->
+            if (bitmap != null) {
+                total += shownWidth(bitmap)
+                tallest = max(tallest, shownHeight(bitmap))
+            }
+        }
+        if (bitmaps.size > 1) total += gap
+        contentWidth = total
+        contentHeight = tallest
+
+        if (alignBottomOnArrive) {
+            alignBottomOnArrive = false
+            targetPanY = minPanY()
+            panY = targetPanY
+        }
+        stepPan()
+
+        val originX = width / 2f - contentWidth / 2f + panX
+        val originY = if (contentHeight <= height) (height - contentHeight) / 2f else panY
+        var cursor = originX
+        bitmaps.forEach { bitmap ->
+            if (bitmap == null) {
+                // Second page still rendering: leave its slot empty.
+                return@forEach
+            }
+            val w = shownWidth(bitmap)
+            val cx = cursor + w / 2f
+            val cy = originY + contentHeight / 2f
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(pageRotation.toFloat())
+            canvas.drawBitmap(bitmap, -bitmap.width / 2f, -bitmap.height / 2f, pagePaint)
+            canvas.restore()
+            cursor += w + gap
+        }
+        if (bitmaps.size > 1 && bitmaps[1] == null) drawSpinner(canvas, width * 0.75f, height / 2f)
+    }
+
+    private fun drawWaiting(canvas: Canvas) {
+        val fb = fallback
+        val fbKey = fallbackKey
+        if (fb != null && fbKey != null && fbKey.page == currentPage && !fb.isRecycled) {
+            val sameLayout = fbKey.fitWidth == fitWidth && fbKey.twoPage == twoPage && fbKey.rotation == pageRotation &&
+                fbKey.viewWidth == width && fbKey.viewHeight == height
+            val scale = if (sameLayout) zoomValues[zoomStep] / fbKey.zoom else 1f
+            val w = shownWidth(fb) * scale
+            val h = shownHeight(fb) * scale
+            contentWidth = w
+            contentHeight = h
+            stepPan()
+            val cx = width / 2f + panX
+            val cy = if (h <= height) height / 2f else panY + h / 2f
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(pageRotation.toFloat())
+            canvas.scale(scale, scale)
+            fallbackPaint.alpha = 200
+            canvas.drawBitmap(fb, -fb.width / 2f, -fb.height / 2f, fallbackPaint)
+            canvas.restore()
+        } else if (currentPage in failedPages) {
+            val message = "This page could not be rendered"
+            val tw = textPaint.measureText(message)
+            canvas.drawText(message, (width - tw) / 2f, height / 2f, textPaint)
+            return
+        } else {
+            val w = if (contentWidth > 0f) min(contentWidth, width * 0.9f) else width * 0.5f
+            val h = if (contentHeight > 0f) min(contentHeight, height * 0.9f) else height * 0.85f
+            tmpRect.set((width - w) / 2f, (height - h) / 2f, (width + w) / 2f, (height + h) / 2f)
+            canvas.drawRoundRect(tmpRect, 6f * density, 6f * density, placeholderPaint)
+        }
+        drawSpinner(canvas, width / 2f, height / 2f)
+    }
+
+    private fun drawSpinner(canvas: Canvas, cx: Float, cy: Float) {
+        val radius = 16f * density
+        tmpRect.set(cx - radius, cy - radius, cx + radius, cy + radius)
+        canvas.drawArc(tmpRect, spinnerAngle, 270f, false, spinnerPaint)
+        spinnerAngle = (spinnerAngle + 9f) % 360f
         postInvalidateOnAnimation()
+    }
+
+    private fun drawStatus(canvas: Canvas) {
+        val elapsed = SystemClock.uptimeMillis() - statusShownAt
+        val alpha = when {
+            elapsed < STATUS_VISIBLE_MS -> 255
+            elapsed < STATUS_VISIBLE_MS + STATUS_FADE_MS -> (255 * (1f - (elapsed - STATUS_VISIBLE_MS).toFloat() / STATUS_FADE_MS)).roundToInt()
+            else -> 0
+        }
+
+        // Thin reading-progress line along the bottom edge: always faintly visible.
+        val barHeight = 3f * density
+        val progress = if (pageCount <= 1) 1f else (lastVisiblePage() + 1).toFloat() / pageCount
+        barTrackPaint.alpha = 40 + (50 * alpha / 255)
+        barPaint.alpha = 110 + (145 * alpha / 255)
+        canvas.drawRect(0f, height - barHeight, width.toFloat(), height.toFloat(), barTrackPaint)
+        canvas.drawRect(0f, height - barHeight, width * progress, height.toFloat(), barPaint)
+
+        if (alpha <= 0) return
+        val text = statusText()
+        val padX = 14f * density
+        val padY = 9f * density
+        val textWidth = textPaint.measureText(text)
+        val left = 24f * density
+        val bottom = height - 18f * density - barHeight
+        val top = bottom - textPaint.textSize - padY * 2
+        tmpRect.set(left, top, left + textWidth + padX * 2, bottom)
+        pillPaint.alpha = 200 * alpha / 255
+        textPaint.alpha = alpha
+        canvas.drawRoundRect(tmpRect, tmpRect.height() / 2f, tmpRect.height() / 2f, pillPaint)
+        canvas.drawText(text, left + padX, bottom - padY - textPaint.descent() + 2f * density, textPaint)
+        textPaint.alpha = 255
+
+        // While fading, redraw every frame; while fully visible, a single delayed
+        // redraw is scheduled from showStatus(), so nothing is wasted here.
+        if (elapsed >= STATUS_VISIBLE_MS) postInvalidateOnAnimation()
+    }
+
+    private fun lastVisiblePage(): Int = visiblePages().lastOrNull() ?: currentPage
+
+    fun statusText(): String {
+        val last = lastVisiblePage()
+        val pages = if (last != currentPage) "Pages ${currentPage + 1}–${last + 1} of $pageCount" else "Page ${currentPage + 1} of $pageCount"
+        return "$pages   ·   $zoomPercent%"
+    }
+
+    private val startStatusFade = Runnable { postInvalidateOnAnimation() }
+
+    private fun showStatus() {
+        statusShownAt = SystemClock.uptimeMillis()
+        removeCallbacks(startStatusFade)
+        postDelayed(startStatusFade, STATUS_VISIBLE_MS)
+    }
+
+    // ---- pan maths ----
+
+    private fun stepPan() {
+        targetPanX = targetPanX.coerceIn(-maxPanX(), maxPanX())
+        targetPanY = targetPanY.coerceIn(minPanY(), 0f)
+        val dx = targetPanX - panX
+        val dy = targetPanY - panY
+        if (abs(dx) > 0.5f || abs(dy) > 0.5f) {
+            panX += dx * PAN_SMOOTHING
+            panY += dy * PAN_SMOOTHING
+            postInvalidateOnAnimation()
+        } else {
+            panX = targetPanX
+            panY = targetPanY
+        }
     }
 
     private fun resetPan() {
         panX = 0f
         panY = 0f
-    }
-
-    private fun clampPanIfNeeded() {
-        panX = panX.coerceIn(-maxPanX(), maxPanX())
-        panY = panY.coerceIn(minPanY(), maxPanY())
+        targetPanX = 0f
+        targetPanY = 0f
     }
 
     private fun maxPanX(): Float = max(0f, (contentWidth - width) / 2f)
 
-    private fun maxPanY(): Float = 0f
+    private fun minPanY(): Float = -max(0f, contentHeight - height)
 
-    private fun minPanY(): Float = -max(0f, contentHeight - availablePageHeight())
+    private fun shownWidth(bitmap: Bitmap): Float = (if (pageRotation % 180 == 0) bitmap.width else bitmap.height).toFloat()
 
-    private fun availablePageHeight(): Float = max(1f, height - bottomSafeArea())
+    private fun shownHeight(bitmap: Bitmap): Float = (if (pageRotation % 180 == 0) bitmap.height else bitmap.width).toFloat()
 
-    private fun bottomSafeArea(): Float = 56f * resources.displayMetrics.density
-
-    private fun pageGroupCenterY(): Float {
-        return if (contentHeight <= availablePageHeight()) {
-            availablePageHeight() / 2f
-        } else {
-            contentHeight / 2f
-        }
-    }
-
-    private fun shownWidth(rendered: Bitmap): Int = if (rotation % 180 == 0) rendered.width else rendered.height
-
-    private fun shownHeight(rendered: Bitmap): Int = if (rotation % 180 == 0) rendered.height else rendered.width
-
-    private fun canPanHorizontal(direction: Int): Boolean {
-        val maxPan = maxPanX()
-        if (maxPan <= 0f) return false
-        return if (direction < 0) panX < maxPan else panX > -maxPan
-    }
-
-    private fun showPageTransition(oldPage: Int, newPage: Int) {
-        pageTransitionText = if (newPage > oldPage) {
-            "Page ${oldPage + 1} finished  |  Page ${newPage + 1} starts"
-        } else {
-            "Page ${newPage + 1} starts"
-        }
-        pageTransitionUntilMs = System.currentTimeMillis() + 1400L
-    }
-
-    private fun drawPageTransition(canvas: Canvas) {
-        val text = pageTransitionText ?: return
-        val remaining = pageTransitionUntilMs - System.currentTimeMillis()
-        if (remaining <= 0L) {
-            pageTransitionText = null
-            return
-        }
-        val alpha = min(220, max(0, remaining / 5).toInt())
-        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(alpha, 116, 205, 255)
-            strokeWidth = 2f * resources.displayMetrics.density
-        }
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(alpha, 255, 255, 255)
-            textSize = 16f * resources.displayMetrics.density
-        }
-        val y = 58f * resources.displayMetrics.density
-        canvas.drawLine(24f, y, width - 24f, y, linePaint)
-        canvas.drawText(text, 24f, y - 10f * resources.displayMetrics.density, textPaint)
-        postInvalidateOnAnimation()
+    private companion object {
+        const val STATUS_VISIBLE_MS = 2200L
+        const val STATUS_FADE_MS = 450L
+        const val PAN_SMOOTHING = 0.38f
     }
 }

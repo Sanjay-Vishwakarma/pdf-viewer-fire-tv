@@ -1,3 +1,29 @@
 <resources>
     <string name="app_name">PDF Viewer</string>
+    <string name="section_continue">Continue reading</string>
+    <string name="section_locations">Locations</string>
+    <string name="section_files">Files</string>
+    <string name="loading">Loading…</string>
+    <string name="empty_folder_title">Nothing here</string>
+    <string name="empty_folder_body">This folder has no sub-folders or PDF files.</string>
+    <string name="permission_title">Allow storage access</string>
+    <string name="permission_body">PDF Viewer needs permission to read files on this device so it can show your PDFs.</string>
+    <string name="permission_action">Grant access</string>
+    <string name="home_hints">◀ ▶ ▲ ▼  Move      OK  Open      ⟵  Back / Up one level</string>
+    <string name="viewer_hints">◀ ▶  Turn page      ▲ ▼  Scroll      OK  Tools      ⟵  Close</string>
+    <string name="toolbar_zoom_out">Zoom −</string>
+    <string name="toolbar_zoom_in">Zoom +</string>
+    <string name="toolbar_fit_width">Fit: Width</string>
+    <string name="toolbar_fit_page">Fit: Page</string>
+    <string name="toolbar_two_pages_off">Two pages: Off</string>
+    <string name="toolbar_two_pages_on">Two pages: On</string>
+    <string name="toolbar_go_to">Go to page</string>
+    <string name="toolbar_rotate">Rotate</string>
+    <string name="toolbar_night_off">Night: Off</string>
+    <string name="toolbar_night_on">Night: On</string>
+    <string name="toolbar_close">Close</string>
+    <string name="jump_title">Go to page</string>
+    <string name="jump_go">Go</string>
+    <string name="jump_cancel">Cancel</string>
+    <string name="opening_pdf">Opening PDF…</string>
 </resources>

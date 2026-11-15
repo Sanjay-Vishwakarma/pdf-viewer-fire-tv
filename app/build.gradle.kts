@@ -14,8 +14,8 @@ android {
         applicationId = "com.ippo561.firetvpdfviewer"
         minSdk = 21
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
@@ -34,4 +34,5 @@ android {
 
 dependencies {
     implementation(libs.androidx.activity)
+    implementation(libs.androidx.recyclerview)
 }

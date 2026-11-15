@@ -1,350 +1,184 @@
 package com.ippo561.firetvpdfviewer
 
 import android.Manifest
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.Settings
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import com.ippo561.firetvpdfviewer.storage.RecentPdfStore
-import com.ippo561.firetvpdfviewer.storage.StorageScanner
-import com.ippo561.firetvpdfviewer.ui.RemoteTextButton
-import com.ippo561.firetvpdfviewer.ui.browserRow
-import com.ippo561.firetvpdfviewer.ui.chip
-import com.ippo561.firetvpdfviewer.ui.dp
-import com.ippo561.firetvpdfviewer.ui.label
-import com.ippo561.firetvpdfviewer.ui.overlayAction
-import com.ippo561.firetvpdfviewer.ui.sectionTitle
-import com.ippo561.firetvpdfviewer.viewer.PdfPageView
+import com.ippo561.firetvpdfviewer.ui.HomeScreen
+import com.ippo561.firetvpdfviewer.viewer.ViewerScreen
 import java.io.File
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), HomeScreen.Listener, ViewerScreen.Listener {
+
     private lateinit var root: FrameLayout
     private lateinit var recentStore: RecentPdfStore
-    private var browserDir: File = Environment.getExternalStorageDirectory()
-    private var currentFile: File? = null
-    private var viewer: PdfPageView? = null
-    private var overlay: LinearLayout? = null
-    private var overlayHeader: RemoteTextButton? = null
-    private var firstOverlayAction: RemoteTextButton? = null
-    private var isViewerOpen = false
+    private var home: HomeScreen? = null
+    private var viewer: ViewerScreen? = null
+    private var viewerFile: File? = null
     private var openedFromExternalApp = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         recentStore = RecentPdfStore(this)
         root = FrameLayout(this)
         setContentView(root)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = handleBackPressed()
+            override fun handleOnBackPressed() = handleBack()
         })
-        intent?.data?.takeIf { intent?.action == Intent.ACTION_VIEW }?.let {
+
+        val data = intent?.data
+        if (intent?.action == Intent.ACTION_VIEW && data != null) {
             openedFromExternalApp = true
-            openPdf(it)
-        } ?: run {
-            showBrowser()
-            requestStorageAccessIfNeeded()
+            openUri(data)
+        } else {
+            ensureHome()
+            requestLegacyPermissionIfNeeded()
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val data = intent.data
+        if (intent.action == Intent.ACTION_VIEW && data != null) openUri(data)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Picks up newly granted permission and refreshed "continue reading" cards.
+        if (viewer == null) home?.refresh()
+    }
+
     override fun onDestroy() {
-        viewer?.closeDocument()
+        viewer?.destroy()
         super.onDestroy()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val pdfView = viewer ?: return super.onKeyDown(keyCode, event)
-        if (!isViewerOpen) return super.onKeyDown(keyCode, event)
-
-        if (overlay?.visibility == View.VISIBLE) {
-            if (keyCode == KeyEvent.KEYCODE_MENU) {
-                hideOverlay()
-                return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-                hideOverlay()
-                pdfView.panVertical(-1)
-                return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                hideOverlay()
-                pdfView.panVertical(1)
-                return true
-            }
-            if (currentFocus is RemoteTextButton) return super.onKeyDown(keyCode, event)
-            firstOverlayAction?.requestFocus()
-            return true
-        }
-
-        return when (keyCode) {
-            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                showOverlay()
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                pdfView.panOrPreviousPage()
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                pdfView.panOrNextPage()
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_UP -> {
-                pdfView.panVertical(-1)
-                true
-            }
-            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                pdfView.panVertical(1)
-                true
-            }
-            else -> super.onKeyDown(keyCode, event)
-        }
+        val screen = viewer
+        if (screen != null && screen.onKeyDown(keyCode, event)) return true
+        return super.onKeyDown(keyCode, event)
     }
 
-    private fun handleBackPressed() {
-        if (isViewerOpen) {
-            if (overlay?.visibility == View.VISIBLE) hideOverlay() else closeViewer()
-        } else if (browserDir.parentFile != null && browserDir != Environment.getExternalStorageDirectory()) {
-            browserDir = browserDir.parentFile ?: browserDir
-            showBrowser()
-        } else {
-            finish()
-        }
-    }
-
-    private fun requestStorageAccessIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            runCatching {
-                startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                    data = Uri.parse("package:$packageName")
-                })
-            }.onFailure {
-                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 10)
-        }
-    }
-
-    private fun showBrowser() {
-        isViewerOpen = false
-        overlay = null
-        overlayHeader = null
-        firstOverlayAction = null
-        root.removeAllViews()
-        root.setBackgroundColor(Color.rgb(12, 16, 22))
-
-        val page = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(32), dp(24), dp(32), dp(24))
-        }
-        root.addView(page, FrameLayout.LayoutParams(-1, -1))
-        page.addView(label("Fire TV PDF Viewer", 28, Color.WHITE, bold = true))
-        page.addView(label(browserDir.absolutePath, 15, Color.rgb(170, 184, 204)))
-        page.addView(sectionTitle("Recent files"))
-        page.addView(recentFilesRow())
-        page.addView(sectionTitle("Storage roots"))
-        page.addView(storageRootsRow())
-        page.addView(sectionTitle("Folders and PDFs"))
-
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        page.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        addBrowserEntries(list)
-    }
-
-    private fun addBrowserEntries(list: LinearLayout) {
-        val entries = StorageScanner.entries(browserDir)
-        if (entries.isEmpty()) {
-            list.addView(label("No folders or PDF files found here.", 18, Color.rgb(210, 218, 232)))
+    private fun handleBack() {
+        val screen = viewer
+        if (screen != null) {
+            if (!screen.onBackPressed()) closeViewer()
             return
         }
-        entries.forEachIndexed { index, file ->
-            val prefix = when {
-                file.name == ".." -> "../"
-                file.isDirectory -> "[DIR] "
-                else -> "[PDF] "
-            }
-            val row = browserRow(prefix + file.name)
-            row.setOnClickListener { openBrowserEntry(file) }
-            list.addView(row)
-            if (index == 0) row.requestFocus()
-        }
+        if (home?.goUp() != true) finish()
     }
 
-    private fun openBrowserEntry(file: File) {
-        when {
-            file.name == ".." -> {
-                browserDir = browserDir.parentFile ?: browserDir
-                showBrowser()
-            }
-            file.isDirectory -> {
-                browserDir = file
-                showBrowser()
-            }
-            else -> openPdf(file, recentStore.savedPage(file))
-        }
+    // ---- home ----
+
+    private fun ensureHome(): HomeScreen {
+        home?.let { return it }
+        val screen = HomeScreen(this, root, recentStore, this)
+        root.addView(screen.view, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        home = screen
+        screen.refresh()
+        return screen
     }
 
-    private fun recentFilesRow(): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val recent = recentStore.read()
-        if (recent.isEmpty()) {
-            row.addView(label("No recent PDFs yet", 17, Color.rgb(160, 170, 185)))
-        } else {
-            recent.forEach { entry ->
-                val file = File(entry.path)
-                row.addView(chip(file.name.ifBlank { entry.path }).apply {
-                    setOnClickListener { openPdf(file, entry.page) }
-                })
-            }
-        }
-        return HorizontalScrollView(this).apply { addView(row) }
-    }
-
-    private fun storageRootsRow(): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        StorageScanner.roots().forEach { dir ->
-            row.addView(chip(dir.absolutePath).apply {
-                setOnClickListener {
-                    browserDir = dir
-                    showBrowser()
-                }
-            })
-        }
-        return HorizontalScrollView(this).apply { addView(row) }
-    }
-
-    private fun openPdf(file: File, page: Int) {
-        if (!file.exists() || !file.canRead()) {
+    override fun onOpenPdf(file: File, page: Int) {
+        if (!file.isFile || !file.canRead()) {
             Toast.makeText(this, "Cannot read ${file.name}", Toast.LENGTH_LONG).show()
             return
         }
-        openPdfInternal(
-            onOpen = { it.openDocument(file, page) },
-            onPageChanged = { recentStore.save(file, it) },
-            onOpened = {
-                currentFile = file
-                recentStore.save(file, it.currentPage)
+        viewerFile = file
+        openViewer(file.name, page) { ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) }
+    }
+
+    override fun onGrantStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appSpecific = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))
+            runCatching { startActivity(appSpecific) }.onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                    .onFailure { Toast.makeText(this, "Open Settings > Apps > PDF Viewer > Permissions", Toast.LENGTH_LONG).show() }
             }
-        )
-    }
-
-    private fun openPdf(uri: Uri) {
-        openPdfInternal(
-            onOpen = { it.openDocument(uri, 0) },
-            onPageChanged = {},
-            onOpened = { currentFile = null }
-        )
-    }
-
-    private fun openPdfInternal(
-        onOpen: (PdfPageView) -> Unit,
-        onPageChanged: (Int) -> Unit,
-        onOpened: (PdfPageView) -> Unit
-    ) {
-        root.removeAllViews()
-        root.setBackgroundColor(Color.BLACK)
-        val pdfView = PdfPageView(this).apply { this.onPageChanged = onPageChanged }
-        try {
-            onOpen(pdfView)
-        } catch (error: Exception) {
-            Toast.makeText(this, "Failed to open PDF: ${error.message}", Toast.LENGTH_LONG).show()
-            showBrowser()
-            return
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), PERMISSION_REQUEST)
         }
+    }
 
-        onOpened(pdfView)
-        viewer = pdfView
-        isViewerOpen = true
-        root.addView(pdfView, FrameLayout.LayoutParams(-1, -1))
-        root.addView(buildOverlay(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-        overlay?.visibility = View.GONE
-        pdfView.requestFocus()
+    /** On Android 6-10 the runtime permission dialog is quick, so ask straight away. */
+    private fun requestLegacyPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.M until Build.VERSION_CODES.R &&
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), PERMISSION_REQUEST)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == PERMISSION_REQUEST) home?.refresh()
+    }
+
+    // ---- viewer ----
+
+    private fun openUri(uri: Uri) {
+        viewerFile = null
+        val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "PDF"
+        openViewer(name, 0) {
+            contentResolver.openFileDescriptor(uri, "r") ?: error("Unable to open document")
+        }
+    }
+
+    private fun openViewer(title: String, page: Int, opener: () -> ParcelFileDescriptor) {
+        viewer?.let { existing ->
+            existing.destroy()
+            root.removeView(existing.view)
+        }
+        home?.view?.visibility = View.GONE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val screen = ViewerScreen(this, root, this)
+        viewer = screen
+        root.addView(screen.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        screen.open(title, page, opener)
     }
 
     private fun closeViewer() {
-        viewer?.closeDocument()
+        val screen = viewer ?: return
         viewer = null
-        currentFile = null
-        if (openedFromExternalApp) {
+        viewerFile = null
+        screen.destroy()
+        root.removeView(screen.view)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (openedFromExternalApp && home == null) {
             finish()
-        } else {
-            showBrowser()
+            return
         }
+        val homeScreen = ensureHome()
+        homeScreen.view.visibility = View.VISIBLE
+        homeScreen.refresh()
     }
 
-    private fun buildOverlay(): LinearLayout {
-        return LinearLayout(this).apply {
-            this@MainActivity.overlay = this
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(24), dp(16), dp(24), dp(16))
-            setBackgroundColor(Color.argb(240, 12, 17, 25))
-            overlayHeader = overlayAction("Tools") { }.apply {
-                isClickable = false
-                isFocusable = true
-            }
-            addView(overlayHeader)
-            addOverlayAction("- Zoom") { viewer?.zoomOut() }
-            addOverlayAction("+ Zoom") { viewer?.zoomIn() }
-            addOverlayAction("Fit") { viewer?.toggleFitMode() }
-            addOverlayAction("2 Page") { viewer?.toggleTwoPageMode() }
-            addOverlayAction("Jump") { showJumpDialog() }
-            addOverlayAction("Rotate") { viewer?.rotateClockwise() }
-            addOverlayAction("Night") { viewer?.toggleNightMode() }
-            addOverlayAction("Back") { closeViewer() }
-        }
+    override fun onCloseRequested() = closeViewer()
+
+    override fun onOpenFailed(error: Throwable) {
+        Toast.makeText(this, "Could not open PDF: ${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+        closeViewer()
     }
 
-    private fun LinearLayout.addOverlayAction(text: String, action: () -> Unit) {
-        val button = overlayAction(text) { action() }
-        if (firstOverlayAction == null) firstOverlayAction = button
-        addView(button)
+    override fun onPageChanged(page: Int, pageCount: Int) {
+        viewerFile?.let { recentStore.save(it, page, pageCount) }
     }
 
-    private fun showJumpDialog() {
-        val pdfView = viewer ?: return
-        val input = EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            hint = "1-${pdfView.pageCount}"
-            setText((pdfView.currentPage + 1).toString())
-            selectAll()
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Jump to page")
-            .setView(input)
-            .setPositiveButton("Go") { _, _ -> input.text.toString().toIntOrNull()?.let { pdfView.goToPage(it - 1) } }
-            .setNegativeButton("Cancel", null)
-            .setOnDismissListener { firstOverlayAction?.requestFocus() }
-            .show()
-    }
-
-    private fun showOverlay() {
-        overlay?.visibility = View.VISIBLE
-        overlayHeader?.post { overlayHeader?.requestFocus() }
-    }
-
-    private fun hideOverlay() {
-        overlay?.visibility = View.GONE
-        viewer?.requestFocus()
+    private companion object {
+        const val PERMISSION_REQUEST = 10
     }
 }
